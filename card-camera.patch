@@ -434,7 +434,7 @@ index adb09df..75b904b 100644
              ) : (
                /* Expanded: Full status section */
                <>
-+                {showCamera && canOpenCamera && (
++                {showCamera && hasPermission('camera:view') && (
 +                  <PrinterCardCamera
 +                    printerId={printer.id}
 +                    printerName={printer.name}
@@ -459,7 +459,7 @@ index adb09df..75b904b 100644
        )}
  
 +      {/* Camera on the cards (#2519). S cards have no room for it. */}
-+      {pageView === 'cards' && (hasPermission('camera:view') || hasPermission('camera:view_own')) && (
++      {pageView === 'cards' && hasPermission('camera:view') && (
 +        <button
 +          type="button"
 +          onClick={() => {

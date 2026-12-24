@@ -89,9 +89,10 @@ jobs:
         run: |
           set -euo pipefail
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir image && mv src/static image/static  # not src: its .dockerignore drops static/
           docker buildx build --platform linux/arm64 --provenance=false --push \
             --build-arg "UPSTREAM=$REF" \
             --label "org.opencontainers.image.version=$VERSION" \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.licenses=AGPL-3.0" \
-            -t "$IMAGE:latest" -t "$IMAGE:$KEY" -f Dockerfile src
+            -t "$IMAGE:latest" -t "$IMAGE:$KEY" -f Dockerfile image
