@@ -1,0 +1,500 @@
+diff --git a/frontend/src/__tests__/pages/PrintersPageCardCamera.test.tsx b/frontend/src/__tests__/pages/PrintersPageCardCamera.test.tsx
+new file mode 100644
+index 0000000..3729cfd
+--- /dev/null
++++ b/frontend/src/__tests__/pages/PrintersPageCardCamera.test.tsx
+@@ -0,0 +1,87 @@
++/** The live camera inside the printer cards (#2519). */
++import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
++import { act, screen } from '@testing-library/react';
++import userEvent from '@testing-library/user-event';
++import { http, HttpResponse } from 'msw';
++import { render } from '../utils';
++import { server } from '../mocks/server';
++import { PrintersPage } from '../../pages/PrintersPage';
++
++const printer = {
++  id: 1, name: 'Workshop', serial_number: '03919C111111111', model: 'X2D', ip_address: '192.168.1.100',
++  access_code: '12345678', enabled: true, is_active: true, nozzle_diameter: 0.4, auto_archive: true,
++  camera_rotation: 0, created_at: '2024-01-01T00:00:00Z', updated_at: '2024-01-01T00:00:00Z',
++};
++const status = {
++  connected: true, state: 'IDLE', progress: 0, layer_num: 0, total_layers: 0,
++  temperatures: { nozzle: 25, bed: 25, chamber: 25 }, remaining_time: 0, wifi_signal: -50, vt_tray: [],
++};
++const store = new Map<string, string>();
++const observed = new Map<Element, (visible: boolean) => void>();
++
++beforeEach(() => {
++  store.clear();
++  observed.clear();
++  vi.mocked(localStorage.getItem).mockImplementation((key: string) => store.get(key) ?? null);
++  vi.mocked(localStorage.setItem).mockImplementation((key: string, value: string) => {
++    store.set(key, String(value));
++  });
++  vi.stubGlobal('IntersectionObserver', class {
++    private cb: IntersectionObserverCallback;
++    constructor(cb: IntersectionObserverCallback) { this.cb = cb; }
++    observe(el: Element) {
++      observed.set(el, (isIntersecting) =>
++        this.cb([{ isIntersecting, target: el } as IntersectionObserverEntry], this as unknown as IntersectionObserver));
++    }
++    unobserve() {}
++    disconnect() {}
++  });
++  server.use(
++    http.get('/api/v1/printers/', () => HttpResponse.json([printer])),
++    http.get('/api/v1/printers/:id/status', () => HttpResponse.json(status)),
++    http.post('/api/v1/printers/:id/camera/stop', () => HttpResponse.json({})),
++    http.get('/api/v1/settings/ui-preferences', () => HttpResponse.json({})),
++    http.get('/api/v1/queue/', () => HttpResponse.json([])),
++  );
++});
++
++afterEach(() => {
++  vi.unstubAllGlobals();
++  vi.mocked(localStorage.getItem).mockReset();
++  vi.mocked(localStorage.setItem).mockReset();
++});
++
++describe('Camera on printer cards (#2519)', () => {
++  it('is off until switched on, and remembers the choice', async () => {
++    render(<PrintersPage />);
++    await screen.findByText('Status');
++    expect(screen.queryByTestId('printer-card-camera')).not.toBeInTheDocument();
++
++    await userEvent.setup().click(screen.getAllByRole('button', { name: 'Camera on cards' })[0]);
++
++    expect(await screen.findByTestId('printer-card-camera')).toBeInTheDocument();
++    expect(store.get('printerCardCamera')).toBe('true');
++  });
++
++  it('streams only while the card is on screen, and never polls snapshots', async () => {
++    store.set('printerCardCamera', 'true');
++    render(<PrintersPage />);
++    const camera = await screen.findByTestId('printer-card-camera');
++    expect(camera.querySelector('img')).toBeNull();
++
++    act(() => observed.get(camera)!(true));
++    expect(camera.querySelector('img')?.getAttribute('src')).toContain('/camera/stream');
++
++    act(() => observed.get(camera)!(false));
++    expect(camera.querySelector('img')).toBeNull();
++  });
++
++  it('is not shown on small cards', async () => {
++    store.set('printerCardCamera', 'true');
++    store.set('printerCardSize', '1');
++    render(<PrintersPage />);
++    await screen.findByText('Workshop');
++    expect(screen.queryByTestId('printer-card-camera')).not.toBeInTheDocument();
++    expect(screen.getAllByRole('button', { name: 'Camera on cards' })[0]).toBeDisabled();
++  });
++});
+diff --git a/frontend/src/components/CameraTile.tsx b/frontend/src/components/CameraTile.tsx
+index 8c46ae0..9ac3f3f 100644
+--- a/frontend/src/components/CameraTile.tsx
++++ b/frontend/src/components/CameraTile.tsx
+@@ -50,6 +50,9 @@ interface CameraTileProps {
+   // finish time beside the time left while printing.
+   temperatures?: CameraTileTemperatures | null;
+   timeFormat?: TimeFormat;
++  // The printer's name and the live/snapshot badge. Off inside a printer card,
++  // which already names the printer (#2519).
++  showLabels?: boolean;
+ }
+ 
+ // Tiles render lighter than EmbeddedCameraViewer's full window: lower fps,
+@@ -121,6 +124,7 @@ export function CameraTile({
+   queuePreheat = null,
+   temperatures = null,
+   timeFormat = 'system',
++  showLabels = true,
+ }: CameraTileProps) {
+   const { t } = useTranslation();
+   const [bust, setBust] = useState(0);
+@@ -390,7 +394,7 @@ export function CameraTile({
+       )}
+ 
+       {/* Mode indicator (top-right) */}
+-      <span
++      {showLabels && <span
+         className={`absolute right-2 top-2 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
+           mode === 'live'
+             ? 'bg-red-500/80 text-white'
+@@ -404,10 +408,10 @@ export function CameraTile({
+           : mode === 'snapshot'
+             ? t('printers.camWall.snap')
+             : t('printers.camWall.off')}
+-      </span>
++      </span>}
+ 
+       {/* Bottom overlay: name + (when full) print info */}
+-      <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/55 to-transparent px-2 pb-1.5 pt-3 text-white">
++      {(showLabels || showInfoStrip || showTemps) && <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/55 to-transparent px-2 pb-1.5 pt-3 text-white">
+         {showInfoStrip && (
+           <div className="mb-0.5 space-y-0.5 text-[11px] leading-tight text-white/90">
+             {fileLabel && (
+@@ -470,8 +474,8 @@ export function CameraTile({
+             )}
+           </div>
+         )}
+-        <span className="block truncate text-xs font-medium">{printerName}</span>
+-      </div>
++        {showLabels && <span className="block truncate text-xs font-medium">{printerName}</span>}
++      </div>}
+     </>
+   );
+ 
+diff --git a/frontend/src/components/PrinterCardCamera.tsx b/frontend/src/components/PrinterCardCamera.tsx
+new file mode 100644
+index 0000000..bec0808
+--- /dev/null
++++ b/frontend/src/components/PrinterCardCamera.tsx
+@@ -0,0 +1,45 @@
++import { useEffect, useRef, useState } from 'react';
++import { CameraTile } from './CameraTile';
++
++interface PrinterCardCameraProps {
++  printerId: number;
++  printerName: string;
++  cameraRotation?: number;
++  /** Opens the full camera view; omitted while cards are being selected. */
++  onClick?: () => void;
++}
++
++/**
++ * The live camera inside a printer card (#2519). Live or nothing: a snapshot
++ * can switch the chamber light on, so a card never polls them (#3479).
++ */
++export function PrinterCardCamera({ printerId, printerName, cameraRotation, onClick }: PrinterCardCameraProps) {
++  const rootRef = useRef<HTMLDivElement>(null);
++  const [visible, setVisible] = useState(false);
++
++  // Streams only while on screen, at the same 40% as the Cam Wall's tiles.
++  useEffect(() => {
++    if (!rootRef.current) return;
++    const observer = new IntersectionObserver(
++      (entries) => setVisible(entries[entries.length - 1].isIntersecting),
++      { threshold: 0.4 },
++    );
++    observer.observe(rootRef.current);
++    return () => observer.disconnect();
++  }, []);
++
++  return (
++    <div ref={rootRef} className="mb-3" data-testid="printer-card-camera">
++      <CameraTile
++        printerId={printerId}
++        printerName={printerName}
++        cameraRotation={cameraRotation}
++        mode={visible ? 'live' : 'paused'}
++        snapshotIntervalMs={0}
++        connected
++        showLabels={false}
++        onClick={onClick}
++      />
++    </div>
++  );
++}
+diff --git a/frontend/src/i18n/locales/cs.ts b/frontend/src/i18n/locales/cs.ts
+index bb6ee16..884d118 100644
+--- a/frontend/src/i18n/locales/cs.ts
++++ b/frontend/src/i18n/locales/cs.ts
+@@ -396,6 +396,7 @@ export default {
+       extraLarge: 'Extra velké karty',
+     },
+     pageView: {
++      cardCamera: 'Kamera na kartách',
+       openCamWallPage: 'Otevřít stěnu kamer jako stránku',
+       cards: 'Karty',
+       camWall: 'Stěna kamer',
+diff --git a/frontend/src/i18n/locales/de.ts b/frontend/src/i18n/locales/de.ts
+index 798dc55..4551fe1 100644
+--- a/frontend/src/i18n/locales/de.ts
++++ b/frontend/src/i18n/locales/de.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Extra große Karten',
+     },
+     pageView: {
++      cardCamera: 'Kamera auf den Karten',
+       openCamWallPage: 'Kamera-Wand als Seite öffnen',
+       cards: 'Karten',
+       camWall: 'Kamera-Wand',
+diff --git a/frontend/src/i18n/locales/en.ts b/frontend/src/i18n/locales/en.ts
+index 40d91d6..4ccceb9 100644
+--- a/frontend/src/i18n/locales/en.ts
++++ b/frontend/src/i18n/locales/en.ts
+@@ -396,6 +396,7 @@ export default {
+       extraLarge: 'Extra large cards',
+     },
+     pageView: {
++      cardCamera: 'Camera on cards',
+       openCamWallPage: 'Open cam wall as page',
+       cards: 'Cards',
+       camWall: 'Cam wall',
+diff --git a/frontend/src/i18n/locales/es.ts b/frontend/src/i18n/locales/es.ts
+index 66b30d0..543573a 100644
+--- a/frontend/src/i18n/locales/es.ts
++++ b/frontend/src/i18n/locales/es.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Tarjetas extragrandes',
+     },
+     pageView: {
++      cardCamera: 'Cámara en las tarjetas',
+       openCamWallPage: 'Abrir el muro de cámaras como página',
+       cards: 'Tarjetas',
+       camWall: 'Muro de cámaras',
+diff --git a/frontend/src/i18n/locales/fr.ts b/frontend/src/i18n/locales/fr.ts
+index 59ad0c2..a93def3 100644
+--- a/frontend/src/i18n/locales/fr.ts
++++ b/frontend/src/i18n/locales/fr.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Très grandes cartes',
+     },
+     pageView: {
++      cardCamera: 'Caméra sur les cartes',
+       openCamWallPage: 'Ouvrir le mur de caméras en pleine page',
+       cards: 'Cartes',
+       camWall: 'Mur de caméras',
+diff --git a/frontend/src/i18n/locales/it.ts b/frontend/src/i18n/locales/it.ts
+index 7b8a03b..9f15bbc 100644
+--- a/frontend/src/i18n/locales/it.ts
++++ b/frontend/src/i18n/locales/it.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Schede extra grandi',
+     },
+     pageView: {
++      cardCamera: 'Telecamera sulle schede',
+       openCamWallPage: 'Apri il muro telecamere come pagina',
+       cards: 'Schede',
+       camWall: 'Muro telecamere',
+diff --git a/frontend/src/i18n/locales/ja.ts b/frontend/src/i18n/locales/ja.ts
+index 40eb8ba..4f4aefb 100644
+--- a/frontend/src/i18n/locales/ja.ts
++++ b/frontend/src/i18n/locales/ja.ts
+@@ -393,6 +393,7 @@ export default {
+       extraLarge: '特大',
+     },
+     pageView: {
++      cardCamera: 'カードにカメラを表示',
+       openCamWallPage: 'カメラウォールをページとして開く',
+       cards: 'カード',
+       camWall: 'カメラウォール',
+diff --git a/frontend/src/i18n/locales/ko.ts b/frontend/src/i18n/locales/ko.ts
+index 82497cf..e5261b7 100644
+--- a/frontend/src/i18n/locales/ko.ts
++++ b/frontend/src/i18n/locales/ko.ts
+@@ -380,6 +380,7 @@ export default {
+       extraLarge: '아주 큰 카드'
+     },
+     pageView: {
++      cardCamera: '카드에 카메라 표시',
+       openCamWallPage: '카메라 월을 페이지로 열기',
+       cards: '카드',
+       camWall: '카메라 월'
+diff --git a/frontend/src/i18n/locales/nl.ts b/frontend/src/i18n/locales/nl.ts
+index 55e3f00..8de07a3 100644
+--- a/frontend/src/i18n/locales/nl.ts
++++ b/frontend/src/i18n/locales/nl.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Extra grote kaarten',
+     },
+     pageView: {
++      cardCamera: 'Camera op kaarten',
+       openCamWallPage: 'Camerawand als pagina openen',
+       cards: 'Kaarten',
+       camWall: 'Camerawand',
+diff --git a/frontend/src/i18n/locales/pl.ts b/frontend/src/i18n/locales/pl.ts
+index 320c798..345a51a 100644
+--- a/frontend/src/i18n/locales/pl.ts
++++ b/frontend/src/i18n/locales/pl.ts
+@@ -396,6 +396,7 @@ export default {
+       extraLarge: 'Bardzo duże karty',
+     },
+     pageView: {
++      cardCamera: 'Kamera na kartach',
+       openCamWallPage: 'Otwórz ścianę kamer jako stronę',
+       cards: 'Karty',
+       camWall: 'Ściana kamer',
+diff --git a/frontend/src/i18n/locales/pt-BR.ts b/frontend/src/i18n/locales/pt-BR.ts
+index 6f93732..d3c954a 100644
+--- a/frontend/src/i18n/locales/pt-BR.ts
++++ b/frontend/src/i18n/locales/pt-BR.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Cartões extra grandes',
+     },
+     pageView: {
++      cardCamera: 'Câmera nos cartões',
+       openCamWallPage: 'Abrir o mural de câmeras como página',
+       cards: 'Cartões',
+       camWall: 'Mural de câmeras',
+diff --git a/frontend/src/i18n/locales/ru.ts b/frontend/src/i18n/locales/ru.ts
+index 13499ef..331d31b 100644
+--- a/frontend/src/i18n/locales/ru.ts
++++ b/frontend/src/i18n/locales/ru.ts
+@@ -386,6 +386,7 @@ export default {
+       extraLarge: "Очень большие карточки",
+     },
+     pageView: {
++      cardCamera: "Камера на карточках",
+       openCamWallPage: "Открыть стену камер как отдельную страницу",
+       cards: "Карточки",
+       camWall: "Стена камер",
+diff --git a/frontend/src/i18n/locales/sv.ts b/frontend/src/i18n/locales/sv.ts
+index 46e6aae..fad862b 100644
+--- a/frontend/src/i18n/locales/sv.ts
++++ b/frontend/src/i18n/locales/sv.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Extra stora kort',
+     },
+     pageView: {
++      cardCamera: 'Kamera på korten',
+       openCamWallPage: 'Öppna kameravägg som sida',
+       cards: 'Kort',
+       camWall: 'Kameravägg',
+diff --git a/frontend/src/i18n/locales/tr.ts b/frontend/src/i18n/locales/tr.ts
+index 8bb2043..c889898 100644
+--- a/frontend/src/i18n/locales/tr.ts
++++ b/frontend/src/i18n/locales/tr.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: 'Çok büyük kartlar',
+     },
+     pageView: {
++      cardCamera: 'Kartlarda kamera',
+       openCamWallPage: 'Kamera duvarını sayfa olarak aç',
+       cards: 'Kartlar',
+       camWall: 'Kamera duvarı',
+diff --git a/frontend/src/i18n/locales/uk.ts b/frontend/src/i18n/locales/uk.ts
+index 6b68780..c760ce1 100644
+--- a/frontend/src/i18n/locales/uk.ts
++++ b/frontend/src/i18n/locales/uk.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: "Дуже великі картки",
+     },
+     pageView: {
++      cardCamera: "Камера на картках",
+       openCamWallPage: "Відкрити панель камер як окрему сторінку",
+       cards: "Картки",
+       camWall: "Панель камер",
+diff --git a/frontend/src/i18n/locales/zh-CN.ts b/frontend/src/i18n/locales/zh-CN.ts
+index 9b94402..0a51f2a 100644
+--- a/frontend/src/i18n/locales/zh-CN.ts
++++ b/frontend/src/i18n/locales/zh-CN.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: '超大卡片',
+     },
+     pageView: {
++      cardCamera: '在卡片上显示摄像头',
+       openCamWallPage: '在独立页面中打开摄像头墙',
+       cards: '卡片',
+       camWall: '摄像头墙',
+diff --git a/frontend/src/i18n/locales/zh-TW.ts b/frontend/src/i18n/locales/zh-TW.ts
+index b696389..ff76a71 100644
+--- a/frontend/src/i18n/locales/zh-TW.ts
++++ b/frontend/src/i18n/locales/zh-TW.ts
+@@ -394,6 +394,7 @@ export default {
+       extraLarge: '超大卡片',
+     },
+     pageView: {
++      cardCamera: '在卡片上顯示攝影機',
+       openCamWallPage: '在獨立頁面中開啟攝影機牆',
+       cards: '卡片',
+       camWall: '攝影機牆',
+diff --git a/frontend/src/pages/PrintersPage.tsx b/frontend/src/pages/PrintersPage.tsx
+index adb09df..75b904b 100644
+--- a/frontend/src/pages/PrintersPage.tsx
++++ b/frontend/src/pages/PrintersPage.tsx
+@@ -203,6 +203,7 @@ import { BulkPrinterToolbar, type PrinterState } from '../components/BulkPrinter
+ import { FileManagerModal } from '../components/FileManagerModal';
+ import { useEmbeddedCameras } from '../contexts/EmbeddedCameraContext';
+ import { CameraWall } from '../components/CameraWall';
++import { PrinterCardCamera } from '../components/PrinterCardCamera';
+ import { DEFAULT_CAM_WALL_TILE_SIZE } from '../components/camWallTileSize';
+ import { savedCamWallControlsMode, saveCamWallControlsMode, type CamWallControlsMode } from '../components/camWallControls';
+ import { ContextMenu, type ContextMenuItem } from '../components/ContextMenu';
+@@ -2295,6 +2296,7 @@ function PrinterCard({
+   onUnassignSpoolmanSpool,
+   timeFormat = 'system',
+   cameraViewMode = 'window',
++  showCamera = false,
+   onOpenEmbeddedCamera,
+   onSelectCameraViewMode,
+   checkPrinterFirmware = true,
+@@ -2340,6 +2342,8 @@ function PrinterCard({
+   onUnassignSpoolmanSpool?: (spoolmanSpoolId: number) => void;
+   timeFormat?: 'system' | '12h' | '24h';
+   cameraViewMode?: CameraViewMode;
++  /** The live camera above the status, on an expanded card (#2519). */
++  showCamera?: boolean;
+   onOpenEmbeddedCamera?: (printerId: number, printerName: string) => void;
+   onSelectCameraViewMode?: (mode: CameraViewMode) => void;
+   checkPrinterFirmware?: boolean;
+@@ -5304,6 +5308,14 @@ function PrinterCard({
+             ) : (
+               /* Expanded: Full status section */
+               <>
++                {showCamera && canOpenCamera && (
++                  <PrinterCardCamera
++                    printerId={printer.id}
++                    printerName={printer.name}
++                    cameraRotation={printer.camera_rotation}
++                    onClick={selectionMode ? undefined : () => openCameraIn(cameraViewMode)}
++                  />
++                )}
+                 <div className="flex items-center gap-2 mb-2">
+                   <span className="text-[length:var(--pc-t10,10px)] uppercase tracking-wider text-bambu-gray font-medium">
+                     {t('printers.status.title', 'Status')}
+@@ -10517,6 +10529,8 @@ export function PrintersPage() {
+   const [pageView, setPageView] = useState<'cards' | 'camwall'>(() => {
+     return localStorage.getItem('printerPageView') === 'camwall' ? 'camwall' : 'cards';
+   });
++  // The live camera inside each M/L/XL card (#2519). Off by default.
++  const [cardCamera, setCardCamera] = useState(() => localStorage.getItem('printerCardCamera') === 'true');
+   // Cam-wall settings — per-user, no backend write (a Pi 4 install caps the
+   // live count lower than a NUC; default 4 is the documented Pi 4 ceiling).
+   const [camWallMaxLive, setCamWallMaxLive] = useState<number>(() => {
+@@ -11408,6 +11422,27 @@ export function PrintersPage() {
+         </RouterLink>
+       )}
+ 
++      {/* Camera on the cards (#2519). S cards have no room for it. */}
++      {pageView === 'cards' && (hasPermission('camera:view') || hasPermission('camera:view_own')) && (
++        <button
++          type="button"
++          onClick={() => {
++            setCardCamera(!cardCamera);
++            localStorage.setItem('printerCardCamera', String(!cardCamera));
++          }}
++          disabled={viewMode === 'compact'}
++          className={`flex h-8 items-center gap-1 rounded-lg border border-bambu-dark-tertiary px-2 text-xs font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${inMenu ? 'w-full justify-center' : ''} ${
++            cardCamera ? 'bg-bambu-green' : 'bg-bambu-dark hover:bg-bambu-dark-tertiary'
++          }`}
++          title={t('printers.pageView.cardCamera')}
++          aria-label={t('printers.pageView.cardCamera')}
++          aria-pressed={cardCamera}
++        >
++          <Video className="w-3.5 h-3.5" />
++          {inMenu && <span>{t('printers.pageView.cardCamera')}</span>}
++        </button>
++      )}
++
+       {/* Card size selector */}
+       <div className={`flex h-8 items-center bg-bambu-dark rounded-lg border border-bambu-dark-tertiary ${inMenu ? 'w-full' : ''}`}>
+         {cardSizeLabels.map((label, index) => {
+@@ -11741,6 +11776,7 @@ export function PrintersPage() {
+                       onUnassignSpoolmanSpool={(id) => unassignSpoolmanMutation.mutate(id)}
+                       timeFormat={settings?.time_format || 'system'}
+                       cameraViewMode={cameraViewMode}
++                      showCamera={cardCamera}
+                       onOpenEmbeddedCamera={openCardCamera}
+                       onSelectCameraViewMode={selectCameraViewMode}
+                       checkPrinterFirmware={firmwareChecksOn}
+@@ -11796,6 +11832,7 @@ export function PrintersPage() {
+               } : undefined}
+               timeFormat={settings?.time_format || 'system'}
+               cameraViewMode={cameraViewMode}
++              showCamera={cardCamera}
+               onOpenEmbeddedCamera={openCardCamera}
+               onSelectCameraViewMode={selectCameraViewMode}
+               checkPrinterFirmware={firmwareChecksOn}

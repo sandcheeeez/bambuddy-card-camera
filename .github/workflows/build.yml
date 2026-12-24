@@ -1,0 +1,97 @@
+name: Build
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['card-camera.patch', 'Dockerfile', '.github/workflows/build.yml']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency: build
+
+env:
+  UPSTREAM: ghcr.io/maziggy/bambuddy
+  IMAGE: ghcr.io/${{ github.repository }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Find the current stable release
+        id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/maziggy/bambuddy/releases/latest --jq .tag_name)
+          docker pull -q --platform linux/arm64 "$UPSTREAM:latest"
+          ref=$(docker image inspect "$UPSTREAM:latest" --format '{{index .RepoDigests 0}}')
+          # The version inside the image decides which source is patched.
+          id=$(docker create --platform linux/arm64 "$ref")
+          docker cp "$id:/app/backend/app/core/config.py" /tmp/config.py
+          docker rm "$id" >/dev/null
+          version=$(sed -n 's/^APP_VERSION = "\([0-9][0-9.]*\)"$/\1/p' /tmp/config.py)
+          echo "image $version, release $tag"
+          if [ -z "$version" ]; then echo "::error::No stable version found in the image"; exit 1; fi
+          clean=${tag#v}; clean=${clean#.}
+          if [ "$version" != "$clean" ]; then
+            echo "::notice::Image and release differ (one is still being published); trying again next time"
+            echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          digest=${ref##*:}
+          key="$version-${digest:0:12}-$(cat card-camera.patch Dockerfile | sha256sum | cut -c1-12)"
+          build=true
+          if docker buildx imagetools inspect "$IMAGE:$key" >/dev/null 2>&1; then build=false; fi
+          { echo "tag=$tag"; echo "ref=$ref"; echo "version=$version"; echo "key=$key"; echo "build=$build"; } | tee -a "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.up.outputs.build == 'true'
+        with:
+          repository: maziggy/bambuddy
+          ref: refs/tags/${{ steps.up.outputs.tag }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.up.outputs.build == 'true'
+        with:
+          node-version: 22
+
+      - name: Patch, test and build the interface
+        if: steps.up.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          git -C src apply --verbose ../card-camera.patch
+          cd src/frontend
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npx vitest run PrintersPageCardCamera CameraTile
+          npm run build
+          test -s ../static/index.html
+          grep -rlq printerCardCamera ../static/assets
+
+      - name: Publish
+        if: steps.up.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ steps.up.outputs.ref }}
+          VERSION: ${{ steps.up.outputs.version }}
+          KEY: ${{ steps.up.outputs.key }}
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx build --platform linux/arm64 --provenance=false --push \
+            --build-arg "UPSTREAM=$REF" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0" \
+            -t "$IMAGE:latest" -t "$IMAGE:$KEY" -f Dockerfile src
